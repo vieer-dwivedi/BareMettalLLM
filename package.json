@@ -71,6 +71,24 @@
           "scope": "application",
           "description": "Approval for file writes. Can also be changed in the chat panel."
         },
+        "internalLlm.pace": {
+          "type": "string",
+          "enum": ["instant", "smooth", "human", "slow"],
+          "enumDescriptions": [
+            "Show text as it arrives. No pause between steps.",
+            "Type text at a steady, quick speed. Pause 0.25 s between steps.",
+            "Type like a person (about 45 characters per second). Pause 1.2 s between steps.",
+            "Type slowly. Pause 2.5 s between steps, so you can follow every action and press Stop before the next one."
+          ],
+          "default": "smooth",
+          "scope": "application",
+          "description": "How fast the assistant types, and how long it pauses between steps. Can also be changed in the chat panel."
+        },
+        "internalLlm.autoContinue": {
+          "type": "boolean",
+          "default": true,
+          "description": "When a reply says what it will do next (\"Next, let's create the venv\") but does not do it, ask the model to carry on (up to 3 times per message). Tool calls written as a code block inside a reply are also run."
+        },
         "internalLlm.autoApprove": {
           "type": "boolean",
           "default": false,

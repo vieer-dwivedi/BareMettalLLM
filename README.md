@@ -44,6 +44,8 @@ Add them in Settings -> `internalLlm.mcpServers` (edit in settings.json):
 | `internalLlm.maxHistoryMessages` | History sent per request |
 | `internalLlm.systemPrompt` | System prompt |
 | `internalLlm.autoApprove` | Run write/command/MCP tools without asking |
+| `internalLlm.pace` | `instant`, `smooth` (default), `human` or `slow`: typing speed and pause between steps |
+| `internalLlm.autoContinue` | Keep going when a reply says what it will do next but does not do it (default on) |
 | `internalLlm.maxToolSteps` | Max tool rounds per message |
 | `internalLlm.mcpServers` | MCP servers (see above) |
 
@@ -113,6 +115,24 @@ The full chat is kept on disk in `.llm-context/conversation.json`. Each request 
 - If it cannot tell which file is meant, send `save it as <file name>`.
 - A successful write cannot be repeated in the same turn. This replaces the old auto-retry described above.
 - Test: `node test/loop.js`.
+
+## Pace, talking while working, auto-continue
+- **Pace picker** (next to Manual / Auto-write in the chat panel, or `internalLlm.pace`):
+
+| Pace | Typing | Pause before each step |
+|---|---|---|
+| Instant | text appears as it arrives | none |
+| Smooth (default) | steady and quick, about 120 characters/s | 0.25 s |
+| Human | about 45 characters/s | 1.2 s |
+| Slow | about 18 characters/s | 2.5 s |
+
+  Typing is only a display effect: a tool card or approval box always appears after the text above it has been typed. The pause is real: Stop ends it, so you can cancel before the next action runs. Stop also shows all text at once.
+- **It talks while it works:** the model is told to say one short sentence before each tool call. Everything it says stays in the chat and in the saved history.
+- **Auto-continue:** if a reply says what it will do next ("Next, let's create the venv") but makes no tool call, the extension asks the model to carry on (up to 3 times per message, `internalLlm.autoContinue`). It does not do this for questions ("how do I..."), offers ("let me know if...") or replies that end with a question.
+- **Tool calls written inside a reply** (a ```` ```json ```` block with `{"name": ..., "arguments": ...}` between sentences) are now run, and the JSON is cut out of the chat bubble. Not for questions, so examples in explanations are never run. Writes and commands still go through the normal Allow / Deny rules.
+- **"continue"** (also "go on", "keep going", "next") alone means: carry out the next step of the plan from the last reply.
+- Shell steps (folders, virtual environments, installs) belong to `run_command`. If the model tries `create_file` with empty content, the error tells it so.
+- Tests: `node test/loop.js` (auto-continue, pace pauses, embedded calls), `node test/ui.js` (typing and ordering).
 
 ## Releasing (GitHub Actions)
 `.github/workflows/release.yml` tests and builds the `.vsix` on pushes to `main`, on pull requests and on manual runs (download it from the run's **Artifacts**).

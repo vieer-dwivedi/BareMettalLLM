@@ -152,5 +152,68 @@ assert.deepStrictEqual(ids.approval.children.map((o) => o.value), ['all']);
 send({ type: 'approvalMode', value: 'manual' });
 assert.strictEqual(ids.approval.children.length, 0);
 
+// Pace: text is typed out, and later messages wait for it
+send({ type: 'history', messages: [] });
+send({ type: 'pace', value: 'human' });
+assert.strictEqual(ids.pace.value, 'human');
+ids.pace.value = 'slow';
+ids.pace.onchange();
+assert.deepStrictEqual(sent.at(-1), { type: 'setPace', value: 'slow' });
+send({ type: 'pace', value: 'human' });
+
+let clock = 1000;
+Date.now = () => clock;
+send({ type: 'busy', value: true });
+send({ type: 'stream_start', id: 's9' });
+send({ type: 'delta', id: 's9', text: 'x'.repeat(90) });
+send({ type: 'stream_end', id: 's9' });
+send({ type: 'tool', id: 't9', name: 'run_command', args: '{}', status: 'running' });
+send({ type: 'busy', value: false });
+const typed = list.querySelector('.bubble.streaming');
+assert.ok(typed, 'the bubble is still being typed');
+assert.strictEqual(list.querySelectorAll('.tool').length, 0, 'the tool card waits for the text above it');
+assert.strictEqual(ids.send.disabled, true, 'busy:false waits too');
+clock += 100;
+paint();
+const partial = typed.textContent.length;
+assert.ok(partial > 0 && partial < 90, `partly typed (${partial})`);
+for (let i = 0; i < 60 && list.querySelectorAll('.tool').length === 0; i++) {
+  clock += 100;
+  paint();
+}
+assert.strictEqual(typed.textContent, 'x'.repeat(90));
+assert.ok(!typed.classList.contains('streaming'));
+assert.strictEqual(list.querySelectorAll('.tool').length, 1);
+assert.strictEqual(ids.send.disabled, false);
+
+// A second stream and its tool card keep their order
+send({ type: 'busy', value: true });
+send({ type: 'stream_start', id: 's10' });
+send({ type: 'delta', id: 's10', text: 'y'.repeat(200) });
+send({ type: 'stream_end', id: 's10' });
+send({ type: 'stream_start', id: 's11' });
+send({ type: 'delta', id: 's11', text: 'next' });
+send({ type: 'stream_end', id: 's11' });
+send({ type: 'tool', id: 't10', name: 'run_command', args: '{}', status: 'running' });
+assert.strictEqual(list.querySelectorAll('.tool').length, 1, 'later messages wait');
+// Stop shows everything at once
+ids.stop.onclick();
+assert.strictEqual(list.querySelectorAll('.tool').length, 2);
+assert.deepStrictEqual(
+  list.querySelectorAll('.bubble').map((b) => b.textContent.slice(0, 4)),
+  ['xxxx', 'yyyy', 'next']
+);
+send({ type: 'busy', value: false });
+
+// Back to instant: text appears as it arrives
+send({ type: 'pace', value: 'instant' });
+send({ type: 'busy', value: true });
+send({ type: 'stream_start', id: 's12' });
+send({ type: 'delta', id: 's12', text: 'z'.repeat(50) });
+send({ type: 'stream_end', id: 's12' });
+send({ type: 'tool', id: 't12', name: 'run_command', args: '{}', status: 'running' });
+assert.strictEqual(list.querySelectorAll('.tool').length, 3, 'no waiting in instant mode');
+send({ type: 'busy', value: false });
+
 console.log('UI LOGIC OK');
 process.exit(0);

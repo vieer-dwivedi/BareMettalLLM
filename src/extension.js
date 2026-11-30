@@ -26,6 +26,7 @@ function activate(context) {
       if (e.affectsConfiguration('internalLlm.mcpServers')) loadMcp();
       if (e.affectsConfiguration('internalLlm.approvalMode') || e.affectsConfiguration('internalLlm.autoApprove'))
         provider.sendApprovalMode();
+      if (e.affectsConfiguration('internalLlm.pace')) provider.sendPace();
       if (e.affectsConfiguration('internalLlm.model') || e.affectsConfiguration('internalLlm.apiUrl')) provider.sendModels();
     }),
 

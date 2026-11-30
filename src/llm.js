@@ -249,8 +249,34 @@ function parseTextToolCalls(content, toolNames) {
   return calls;
 }
 
+/**
+ * Tool calls written inside ``` blocks in the middle of a normal reply, e.g. "Next I will create the
+ * venv:" followed by a fenced {"name": ..., "arguments": ...}. Only complete fenced blocks that parse as
+ * a call to a known tool count. Returns the calls and the prose with those blocks cut out.
+ */
+function extractEmbeddedToolCalls(content, toolNames) {
+  const text = String(content || '');
+  const fence = /^[ \t]*```[\w+-]*[^\n]*\n([\s\S]*?)^[ \t]*```[ \t]*$/gm;
+  const calls = [];
+  let prose = text;
+  for (const m of text.matchAll(fence)) {
+    let value;
+    try {
+      value = JSON.parse(escapeInStrings(m[1].trim()));
+    } catch {
+      continue;
+    }
+    const args = value?.arguments;
+    if (!toolNames.has(value?.name) || !args || typeof args !== 'object' || Array.isArray(args)) continue;
+    calls.push({ id: newCallId(), type: 'function', function: { name: value.name, arguments: JSON.stringify(args) } });
+    prose = prose.replace(m[0], '');
+    if (calls.length >= 3) break;
+  }
+  return { calls, prose: prose.replace(/\n{3,}/g, '\n\n').trim() };
+}
+
 /** One request. Text that looks like a tool call is held back until we know what it is. */
-async function requestWithTextTools(url, body, signal, onDelta) {
+async function requestWithTextTools(url, body, signal, onDelta, embedded = true) {
   const toolNames = new Set((body.tools || []).map((t) => t.function.name));
   if (!toolNames.size) return request(url, body, signal, onDelta);
 
@@ -267,6 +293,14 @@ async function requestWithTextTools(url, body, signal, onDelta) {
   if (!msg.tool_calls) {
     const calls = parseTextToolCalls(msg.content, toolNames);
     if (calls.length) return { ...msg, content: null, tool_calls: calls };
+    if (embedded) {
+      const found = extractEmbeddedToolCalls(msg.content, toolNames);
+      if (found.calls.length) {
+        // Nothing was shown yet when the reply was held back: show only what the model said.
+        if (holding && found.prose) onDelta(found.prose);
+        return { ...msg, content: found.prose || null, tool_calls: found.calls };
+      }
+    }
   }
   if (holding && held) onDelta(held);
   return msg;
@@ -278,12 +312,14 @@ async function requestWithTextTools(url, body, signal, onDelta) {
  * @param {object[]} messages  chat messages (user/assistant/tool)
  * @param {object[]} tools     OpenAI "tools" definitions (may be empty)
  * @param {string} extraSystem extra text appended to the system prompt
- * @param {{signal?:AbortSignal, maxTokens?:number, onDelta?:(text:string)=>void, onRetry?:(reason:string)=>void}} [opts]
+ * @param {{signal?:AbortSignal, maxTokens?:number, onDelta?:(text:string)=>void, onRetry?:(reason:string)=>void, embeddedTools?:boolean}} [opts]
  *        onRetry means: throw away any text received so far, the request is starting again.
+ *        embeddedTools: also run tool calls written as ``` blocks inside a normal reply (default true).
+ *        When such a call is found, content holds only the prose around it.
  * @returns {Promise<{role:string, content:string|null, tool_calls?:object[], finish_reason:string|null}>}
  */
 async function callLlm(messages, tools, extraSystem, opts = {}) {
-  const { signal, maxTokens = 2048, onDelta = () => {}, onRetry = () => {} } = opts;
+  const { signal, maxTokens = 2048, onDelta = () => {}, onRetry = () => {}, embeddedTools = true } = opts;
   const cfg = vscode.workspace.getConfiguration('internalLlm');
   const url = (cfg.get('apiUrl') || '').trim();
   const model = cfg.get('model');
@@ -311,10 +347,16 @@ async function callLlm(messages, tools, extraSystem, opts = {}) {
   for (let attempt = 1; ; attempt++) {
     let received = '';
     try {
-      return await requestWithTextTools(url, body, signal, (text) => {
-        received += text;
-        onDelta(text);
-      });
+      return await requestWithTextTools(
+        url,
+        body,
+        signal,
+        (text) => {
+          received += text;
+          onDelta(text);
+        },
+        embeddedTools
+      );
     } catch (err) {
       if (err.name === 'AbortError') {
         err.partial = received;
@@ -371,4 +413,4 @@ async function listModels() {
   throw new Error(`Could not list models (${lastError.cause?.code || lastError.message})`);
 }
 
-module.exports = { callLlm, listModels };
+module.exports = { callLlm, listModels, parseTextToolCalls, extractEmbeddedToolCalls };

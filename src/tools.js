@@ -120,7 +120,7 @@ function getBuiltinTools() {
       run: async (a) => {
         if (typeof a.content !== 'string' || !a.content.trim()) {
           throw new Error(
-            'content is empty. Call create_file again with the COMPLETE file content in the "content" argument (a plain string).'
+            'content is empty. Call create_file again with the COMPLETE file content in the "content" argument (a plain string). To make a folder or a virtual environment, use run_command instead (e.g. mkdir -p dir, python3 -m venv venv).'
           );
         }
         if (a.content.startsWith(OMITTED)) {

@@ -340,7 +340,8 @@ pre {
   text-overflow: ellipsis;
 }
 
-#approval {
+#approval,
+#pace {
   flex: none;
   padding: 3px 4px;
   color: var(--vscode-dropdown-foreground);

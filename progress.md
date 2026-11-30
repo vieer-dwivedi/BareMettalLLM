@@ -110,3 +110,16 @@ Problem: llama3.2:3b called create_file with empty content, then pasted code in 
 - [x] Manual / Auto-write picker (internalLlm.approvalMode)
 - [x] Offline tests pass, including test/loop.js
 - [ ] User to confirm in VS Code with the real model
+
+## Phase 9: Talks, continues, pace (2026-11-30)
+Problem (user report): after `create_file main.py` the model said "Next, let's create the venv..." and printed the tool call as a ```json block inside the reply. Nothing ran, the turn ended, and typing "continue" only showed "Thinking".
+Cause: text tool calls were only run when the whole reply was the call; a reply with prose + a fenced call was treated as plain text and the turn finished.
+- [x] src/llm.js: `extractEmbeddedToolCalls` runs fenced tool calls found inside a reply (known tools only, max 3); the JSON is cut out of the bubble (stream_end with the prose, or stream_discard if nothing else was said). Off for questions ("how/what/why...").
+- [x] Auto-continue: a reply that announces the next step ("Next, let's create...") without a tool call gets a nudge (max 3 per message, `internalLlm.autoContinue`). Only in "work" turns (tools were used, or a change request, or "continue"). Not for questions, offers ("let me know..."), replies ending in "?", cut-off replies, or replies with code blocks.
+- [x] "continue" / "go on" / "keep going" / "next" alone is sent to the model as "Continue with the plan from your last reply..." (the chat still shows "continue").
+- [x] Rules 8-9 in the system prompt: say one sentence before each tool call; use run_command for shell steps. create_file with empty content now says "use run_command" in its error.
+- [x] Narration (what the assistant said between tool calls) is saved in the history together with the final reply.
+- [x] Pace picker (`internalLlm.pace`: instant / smooth / human / slow): typewriter reveal in the webview (messages below a typing bubble wait, so order stays natural) + a real pause before each tool call and each auto-continue (0 / 0.25 / 1.2 / 2.5 s). Stop ends the pause and shows all text at once. Client default is instant until the extension sends the setting (keeps test/ui.js synchronous).
+- [x] Tests: loop.js (embedded call, question guard, auto-continue, cap, offers, "continue", pace pauses, the reported reply), ui.js (typing, queue order, Stop, back to instant). All suites pass in Docker.
+- [ ] Manual test in VS Code (F5) with the real model: typing feel at each pace, whether llama3.2:3b / qwen2.5-coder:7b follow rule 8 (talk before each tool call)
+- [ ] Version still 0.2.0 (not bumped); bump `version` before tagging a release

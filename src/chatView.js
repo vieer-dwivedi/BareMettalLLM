@@ -14,7 +14,9 @@ RULES:
 4. Use short relative paths (e.g. "src/app.py").
 5. Save lasting user preferences or project facts with remember (one short sentence).
 6. When done, reply in 1-2 sentences naming the file. Do not repeat the file in chat.
-7. Use the project info below; do not ask for what is already there.`;
+7. Use the project info below; do not ask for what is already there.
+8. Talk while you work: before each tool call, say in one short sentence what you are about to do, and call the tool in that same reply. Never write a tool call as JSON or text in chat, and never end a reply with "next I will..." without calling the tool.
+9. Use run_command for shell steps (making folders, creating a virtual environment, installing packages, running code). create_file is only for files with real content.`;
 
 // "create a python file ...", "write list.py", "update the script ..." -> the model must use tools.
 const CHANGE_INTENT =
@@ -28,6 +30,28 @@ const CLAIM = /\b(created|updated|wrote|written|modified|edited|saved|added|rena
 
 // "save it as app.py" can refer to code from the previous reply.
 const SAVE_PREVIOUS = /^\s*(please\s+)?(save|write|put)\b[^\n]{0,30}\b(it|this|that|the code)\b/i;
+
+// "continue", "go on" -> carry on with the plan from the last reply.
+const CONTINUE_CUE = /^\s*(please\s+)?(continue|go on|keep going|carry on|proceed|next)\s*[.!]*\s*$/i;
+const CONTINUE_ASK = 'Continue with the plan from your last reply. Carry out the next step now by calling a tool.';
+// The reply says what it will do next ("Next, let's create the venv") instead of doing it.
+const NEXT_STEP =
+  /\b(let'?s|let me|i'?ll|i will|i am going to|i'm going to|we'?ll|we will|next)\b[^.!?\n]{0,100}\b(?:creat|mak|install|run|add|writ|set ?up|updat|edit|build|activat|generat|initiali[sz]|configur|sav|open|start)\w*/i;
+// ...but offers and questions to the user are not announcements.
+const OFFER = /let me know|feel free|if you (?:want|need|would like|prefer)|would you like|do you want|shall i/i;
+const NUDGE =
+  'Continue now: carry out the next step you just described by calling the tool. Do not describe it again. Use run_command for shell steps (folders, virtual environments, installs) and create_file only for files with real content.';
+const MAX_NUDGES = 3;
+
+function announcesNextStep(content) {
+  const text = String(content || '').trim();
+  if (!text || text.endsWith('?') || OFFER.test(text)) return false;
+  return NEXT_STEP.test(text);
+}
+
+// Pause before each step (ms), so a person can follow along and press Stop before the next action.
+const PACE_PAUSE = { instant: 0, smooth: 250, human: 1200, slow: 2500 };
+const isPace = (value) => Object.prototype.hasOwnProperty.call(PACE_PAUSE, value);
 
 const WRITE_TOOLS = new Set(['create_file', 'edit_file']);
 // Files here can make the editor or git run commands, so they are never written without asking.
@@ -54,6 +78,23 @@ function abortable(promise, signal) {
     }
     signal?.addEventListener('abort', stop, { once: true });
     promise.then(resolve, reject).finally(() => signal?.removeEventListener('abort', stop));
+  });
+}
+
+/** Sleep that ends at once with an AbortError when the user presses Stop. */
+function wait(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const stopped = () => Object.assign(new Error('Stopped'), { name: 'AbortError' });
+    if (signal?.aborted) return reject(stopped());
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(stopped());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -173,7 +214,11 @@ class ChatViewProvider {
         await this.sendHistory();
         this.sendInfo();
         this.sendApprovalMode();
+        this.sendPace();
         await this.sendModels();
+        break;
+      case 'setPace':
+        await this.setPace(m.value);
         break;
       case 'setApprovalMode':
         await this.setApprovalMode(m.value);
@@ -264,6 +309,27 @@ class ChatViewProvider {
     } finally {
       this.sendApprovalMode();
     }
+  }
+
+  sendPace() {
+    const value = vscode.workspace.getConfiguration('internalLlm').get('pace', 'smooth');
+    this.post({ type: 'pace', value: isPace(value) ? value : 'smooth' });
+  }
+
+  async setPace(value) {
+    if (!isPace(value)) return;
+    try {
+      await vscode.workspace.getConfiguration('internalLlm').update('pace', value, vscode.ConfigurationTarget.Global);
+    } finally {
+      this.sendPace();
+    }
+  }
+
+  /** A short pause between agent steps. The length follows the "pace" setting. */
+  pause(signal) {
+    const pace = vscode.workspace.getConfiguration('internalLlm').get('pace', 'smooth');
+    const ms = isPace(pace) ? PACE_PAUSE[pace] : 0;
+    return ms ? wait(ms, signal) : Promise.resolve();
   }
 
   sendInfo() {
@@ -453,7 +519,7 @@ class ChatViewProvider {
   }
 
   /** One streamed LLM request. A chat bubble is opened as soon as visible text arrives. */
-  async streamStep(convo, defs, system, signal, maxTokens) {
+  async streamStep(convo, defs, system, signal, maxTokens, embeddedTools = true) {
     let id = null;
     let text = '';
     let queued = '';
@@ -475,6 +541,7 @@ class ChatViewProvider {
       const msg = await callLlm(convo, defs, system, {
         signal,
         maxTokens,
+        embeddedTools,
         onDelta: (piece) => {
           text += piece;
           if (!id) {
@@ -534,6 +601,11 @@ class ChatViewProvider {
       const cfg = vscode.workspace.getConfiguration('internalLlm');
       const maxHistory = cfg.get('maxHistoryMessages', 20);
       const maxSteps = cfg.get('maxToolSteps', 15);
+      const autoContinue = cfg.get('autoContinue', true);
+      // A tool call written inside a reply is run, except when the person is only asking a question.
+      const embeddedTools = !QUESTION.test(text);
+      // "continue" alone means: go on with the plan from the last reply.
+      const askText = CONTINUE_CUE.test(text) ? CONTINUE_ASK : text;
 
       state = await ctx.loadState();
 
@@ -558,7 +630,7 @@ class ChatViewProvider {
       // Sent with every request: the configured system prompt and the tool definitions.
       const fixedTokens = compress.tokens(cfg.get('systemPrompt')) + compress.tokens(JSON.stringify(defs));
       const context = compress.buildContext({
-        text,
+        text: askText,
         state,
         ...(await this.projectInfo()),
         rules: RULES,
@@ -577,6 +649,9 @@ class ChatViewProvider {
       }
 
       let wrote = false;
+      let toolRuns = 0;
+      let nudges = 0;
+      const narration = []; // what the assistant said along the way, kept for the saved history
       let repeats = 0;
       const succeeded = new Set(); // writes that worked in this turn
       const failures = new Map();
@@ -603,12 +678,19 @@ class ChatViewProvider {
           defs,
           system,
           signal,
-          compress.replyTokens(contextWindow, promptTokens)
+          compress.replyTokens(contextWindow, promptTokens),
+          embeddedTools
         );
 
         if (msg.tool_calls && msg.tool_calls.length) {
           convo.push({ role: 'assistant', content: msg.content ?? null, tool_calls: safeToolCalls(msg.tool_calls) });
-          if (streamId) this.post({ type: 'stream_end', id: streamId });
+          const spoken = (msg.content || '').trim();
+          if (spoken) narration.push(spoken);
+          if (streamId) {
+            // A tool call written as text is cut out of the bubble: only what the model said stays.
+            if (spoken) this.post({ type: 'stream_end', id: streamId, text: spoken });
+            else this.post({ type: 'stream_discard', id: streamId });
+          }
           for (const call of msg.tool_calls) {
             if (signal.aborted) break;
             const keys = repeatKeys(call);
@@ -621,7 +703,9 @@ class ChatViewProvider {
               });
               continue;
             }
+            await this.pause(signal);
             const r = await this.runTool(tools, call);
+            toolRuns++;
             if (r.ok && !r.readOnly) {
               wrote = true;
               actions.push(r.summary);
@@ -641,6 +725,29 @@ class ChatViewProvider {
         }
 
         const content = msg.content || '';
+
+        // The reply says what it will do next but did not do it: go on instead of stopping.
+        const workTurn =
+          CONTINUE_CUE.test(text) || (!QUESTION.test(text) && (toolRuns > 0 || CHANGE_INTENT.test(text)));
+        if (
+          autoContinue &&
+          workTurn &&
+          nudges < MAX_NUDGES &&
+          step < maxSteps - 1 &&
+          msg.finish_reason !== 'length' &&
+          !codeBlocks(content).length &&
+          announcesNextStep(content)
+        ) {
+          nudges++;
+          narration.push(content.trim());
+          if (streamId) this.post({ type: 'stream_end', id: streamId, text: content });
+          else this.post({ type: 'assistant', text: content });
+          convo.push({ role: 'assistant', content }, { role: 'user', content: NUDGE });
+          this.post({ type: 'note', text: 'Continuing with the next step...' });
+          await this.pause(signal);
+          continue;
+        }
+
         final = content || '(no response)';
         if (msg.finish_reason === 'length') final += '\n\n(Reply cut off at the length limit. Send "continue" for more.)';
         finalStream = streamId;
@@ -682,7 +789,7 @@ class ChatViewProvider {
         else this.post({ type: 'assistant', text: final });
       }
 
-      await save(final);
+      await save(narration.length ? [...narration, final].join('\n\n') : final);
       this.startSummary(state, context.windowStart, contextWindow);
     } catch (err) {
       const stopped = err.name === 'AbortError';
@@ -745,6 +852,12 @@ class ChatViewProvider {
       <select id="approval" aria-label="Approval mode">
         <option value="manual">Manual</option>
         <option value="autoWrite">Auto-write</option>
+      </select>
+      <select id="pace" aria-label="Pace" title="Pace: how fast the assistant types and how long it pauses between steps">
+        <option value="instant">Pace: Instant</option>
+        <option value="smooth">Pace: Smooth</option>
+        <option value="human">Pace: Human</option>
+        <option value="slow">Pace: Slow</option>
       </select>
       <span class="spacer"></span>
       <select id="model" aria-label="Model" title="Model"></select>

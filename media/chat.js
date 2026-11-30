@@ -13,6 +13,7 @@
   const newBtn = document.getElementById('new');
   const modelSelect = document.getElementById('model');
   const approvalSelect = document.getElementById('approval');
+  const paceSelect = document.getElementById('pace');
   const info = document.getElementById('info');
   let infoText = '';
 
@@ -128,9 +129,23 @@
 
   // ---------- streaming ----------
 
+  // Pace: "instant" shows text as it arrives. The others type it out at a steady speed (characters per
+  // second) and speed up a little when the text is far ahead, so the reveal never lags behind.
+  const PACE = {
+    instant: { cps: 0, catchup: 0 },
+    smooth: { cps: 120, catchup: 2 },
+    human: { cps: 45, catchup: 0.35 },
+    slow: { cps: 18, catchup: 0.1 }
+  };
+  let pace = PACE.instant; // until the extension sends the setting
+  const held = []; // messages that wait until the text above them has been typed out
+  let draining = false;
+  const IMMEDIATE = new Set(['pace', 'models', 'approvalMode', 'info', 'context']);
+  const STREAM_PARTS = new Set(['delta', 'stream_end', 'stream_discard']);
+
   function startStream(id) {
     const body = addAgent('', 'streaming');
-    streams.set(id, { body, text: '', frame: 0 });
+    streams.set(id, { id, body, text: '', frame: 0, shown: 0, carry: 0, last: 0, ended: false });
     updateStatus();
   }
 
@@ -144,19 +159,59 @@
     const s = streams.get(id);
     if (!s) return;
     s.text += text;
+    if (pace.cps) return schedule(s);
     // At most one repaint per frame, however fast the tokens arrive.
     if (!s.frame) s.frame = requestAnimationFrame(() => paint(s));
+  }
+
+  function schedule(s) {
+    if (s.frame) return;
+    s.last = Date.now();
+    s.frame = requestAnimationFrame(() => type(s));
+  }
+
+  /** One animation frame of the typewriter: reveal a few more characters. */
+  function type(s) {
+    s.frame = 0;
+    const now = Date.now();
+    const dt = Math.min(0.25, Math.max(0, (now - s.last) / 1000));
+    s.last = now;
+    s.carry += (pace.cps + (s.text.length - s.shown) * pace.catchup) * dt;
+    const n = Math.floor(s.carry);
+    s.carry -= n;
+    if (n > 0) {
+      s.shown = Math.min(s.text.length, s.shown + n);
+      // Never cut an emoji in half.
+      const c = s.text.charCodeAt(s.shown - 1);
+      if (c >= 0xd800 && c <= 0xdbff && s.shown < s.text.length) s.shown++;
+      renderText(s.body, s.text.slice(0, s.shown), true);
+      scroll();
+    }
+    if (s.shown < s.text.length) schedule(s);
+    else if (s.ended) finish(s);
+    else drain();
+  }
+
+  /** A stream whose text is complete (and fully shown). */
+  function finish(s) {
+    if (s.frame) cancelAnimationFrame(s.frame);
+    s.frame = 0;
+    renderText(s.body, s.text, false);
+    s.body.classList.remove('streaming');
+    streams.delete(s.id);
+    updateStatus();
+    scroll();
+    drain();
   }
 
   function endStream(id, finalText) {
     const s = streams.get(id);
     if (!s) return;
-    if (s.frame) cancelAnimationFrame(s.frame);
-    renderText(s.body, finalText !== undefined ? finalText : s.text, false);
-    s.body.classList.remove('streaming');
-    streams.delete(id);
-    updateStatus();
-    scroll();
+    if (finalText !== undefined) s.text = finalText;
+    s.ended = true;
+    // The typewriter may still be behind: it finishes the stream when it has caught up.
+    if (!pace.cps || s.shown >= s.text.length) finish(s);
+    else schedule(s);
   }
 
   function discardStream(id) {
@@ -166,6 +221,61 @@
     s.body.remove();
     streams.delete(id);
     updateStatus();
+    drain();
+  }
+
+  // ---------- keeping things in order while text is being typed ----------
+
+  const revealing = () => pace.cps > 0 && [...streams.values()].some((s) => s.shown < s.text.length);
+
+  /** Everything below a message that is still being typed waits for it, so the order stays natural. */
+  function route(m) {
+    if (m.type === 'history') held.length = 0;
+    if (IMMEDIATE.has(m.type) || (STREAM_PARTS.has(m.type) && streams.has(m.id))) return handle(m);
+    if (held.length || revealing()) held.push(m);
+    else handle(m);
+  }
+
+  function drain() {
+    if (draining) return;
+    draining = true;
+    try {
+      while (held.length && !revealing()) {
+        const m = held.shift();
+        handle(m);
+        if (m.type === 'stream_start') {
+          // The rest of this stream is already queued: keep it together, in order.
+          for (let i = 0; i < held.length; ) {
+            if (held[i].id === m.id && STREAM_PARTS.has(held[i].type)) handle(held.splice(i, 1)[0]);
+            else i++;
+          }
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  }
+
+  /** Show all text at once (Stop, or a change of pace), including everything queued behind it. */
+  function flushAll() {
+    for (let round = 0; round < 50; round++) {
+      for (const s of [...streams.values()]) {
+        if (s.frame) cancelAnimationFrame(s.frame);
+        s.frame = 0;
+        s.shown = s.text.length;
+        if (s.ended) finish(s);
+        else renderText(s.body, s.text, true);
+      }
+      drain();
+      if (!held.length && !revealing()) break;
+    }
+  }
+
+  function setPace(value) {
+    const known = Object.prototype.hasOwnProperty.call(PACE, value);
+    pace = known ? PACE[value] : PACE.smooth;
+    paceSelect.value = known ? value : 'smooth';
+    flushAll();
   }
 
   // ---------- tools, approvals, notes ----------
@@ -330,6 +440,7 @@
   }
 
   approvalSelect.onchange = () => vscode.postMessage({ type: 'setApprovalMode', value: approvalSelect.value });
+  paceSelect.onchange = () => vscode.postMessage({ type: 'setPace', value: paceSelect.value });
 
   // ---------- input ----------
 
@@ -353,6 +464,7 @@
   sendBtn.onclick = send;
   stopBtn.onclick = () => {
     stopBtn.disabled = true;
+    flushAll();
     vscode.postMessage({ type: 'stop' });
   };
   newBtn.onclick = () => vscode.postMessage({ type: 'new' });
@@ -392,8 +504,7 @@
     scroll();
   }
 
-  window.addEventListener('message', (e) => {
-    const m = e.data;
+  function handle(m) {
     switch (m.type) {
       case 'history':
         showHistory(m.messages || []);
@@ -444,8 +555,13 @@
       case 'busy':
         setBusy(m.value);
         break;
+      case 'pace':
+        setPace(m.value);
+        break;
     }
-  });
+  }
+
+  window.addEventListener('message', (e) => route(e.data));
 
   input.value = vscode.getState()?.draft || '';
   resizeInput();
