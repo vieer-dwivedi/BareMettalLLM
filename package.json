@@ -1,0 +1,86 @@
+{
+  "name": "internal-llm-assistant",
+  "displayName": "Internal LLM Assistant",
+  "description": "Copilot-style chat for an internal LLM with file tools, MCP support and project-local context.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": [],
+  "main": "./src/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "internalLlm", "title": "Internal LLM", "icon": "media/icon.svg" }
+      ]
+    },
+    "views": {
+      "internalLlm": [
+        { "type": "webview", "id": "internalLlm.chatView", "name": "Chat" }
+      ]
+    },
+    "commands": [
+      { "command": "internalLlm.openChat", "title": "Internal LLM: Open chat" },
+      { "command": "internalLlm.newChat", "title": "Internal LLM: New chat (clear context)", "icon": "$(add)" },
+      { "command": "internalLlm.reloadMcp", "title": "Internal LLM: Reload MCP servers", "icon": "$(refresh)" },
+      { "command": "internalLlm.openContext", "title": "Internal LLM: Open saved context", "icon": "$(json)" },
+      { "command": "internalLlm.openMemory", "title": "Internal LLM: Open project memory", "icon": "$(notebook)" },
+      { "command": "internalLlm.clearMemory", "title": "Internal LLM: Clear project memory" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "internalLlm.newChat", "when": "view == internalLlm.chatView", "group": "navigation@1" },
+        { "command": "internalLlm.reloadMcp", "when": "view == internalLlm.chatView", "group": "navigation@2" },
+        { "command": "internalLlm.openContext", "when": "view == internalLlm.chatView", "group": "navigation@3" },
+        { "command": "internalLlm.openMemory", "when": "view == internalLlm.chatView", "group": "navigation@4" }
+      ]
+    },
+    "configuration": {
+      "title": "Internal LLM",
+      "properties": {
+        "internalLlm.apiUrl": {
+          "type": "string",
+          "default": "http://localhost:11434/v1/chat/completions",
+          "description": "Full URL of the LLM chat endpoint (OpenAI-compatible). Default is the local Ollama Docker container. Replace with your internal LLM URL later."
+        },
+        "internalLlm.model": {
+          "type": "string",
+          "default": "llama3.2:3b",
+          "description": "Model name sent in the request body."
+        },
+        "internalLlm.maxHistoryMessages": {
+          "type": "number",
+          "default": 8,
+          "description": "How many past messages are sent to the LLM as context. Lower = faster on CPU."
+        },
+        "internalLlm.systemPrompt": {
+          "type": "string",
+          "default": "You are a helpful coding assistant.",
+          "description": "System prompt sent with every request."
+        },
+        "internalLlm.autoApprove": {
+          "type": "boolean",
+          "default": false,
+          "description": "If true, file writes, shell commands and MCP tools run without asking. Leave off unless you trust the model."
+        },
+        "internalLlm.maxToolSteps": {
+          "type": "number",
+          "default": 15,
+          "description": "Maximum tool-call rounds per message."
+        },
+        "internalLlm.temperature": {
+          "type": "number",
+          "default": 0.2,
+          "description": "Sampling temperature. Low values (0.1-0.3) make small models follow tool instructions more reliably."
+        },
+        "internalLlm.mcpServers": {
+          "type": "object",
+          "default": {},
+          "markdownDescription": "MCP servers. HTTP: `{ \"pc\": { \"url\": \"https://host/mcp\", \"headers\": { \"Authorization\": \"Bearer ...\" } } }`. Stdio: `{ \"fs\": { \"command\": \"npx\", \"args\": [\"-y\", \"some-mcp-server\"], \"env\": {} } }`."
+        }
+      }
+    }
+  }
+}
