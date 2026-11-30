@@ -57,16 +57,25 @@ does not support function calling, chat still works, but it cannot use file tool
 - Smoke test: `node test/smoke.js` (needs Node; mocks VS Code).
 - Requires VS Code 1.85+.
 
-## Local Ollama (Docker) for testing
+## Remote Ollama over SSH
+Keep this running in a terminal on the machine where VS Code runs the extension:
 ```bash
-docker run -d --name ollama --restart unless-stopped -v ollama:/root/.ollama \
-  -p 127.0.0.1:11434:11434 -e OLLAMA_KEEP_ALIVE=30m -e OLLAMA_MAX_LOADED_MODELS=1 \
-  -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_CONTEXT_LENGTH=8192 ollama/ollama
-docker exec ollama ollama pull llama3.2:3b
+ssh -N -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+  -L 11434:localhost:11434 v2team@192.168.8.97
 ```
-- Defaults in this extension already point to `http://localhost:11434/v1/chat/completions` and `llama3.2:3b`.
-- `llama3.2:3b` returned valid tool calls and runs at about 10 tokens/sec on CPU. `qwen2.5-coder:3b` did NOT (malformed tool JSON).
-- Manage: `docker stop ollama` / `docker start ollama` / `docker exec ollama ollama list`.
+- `-N` only forwards the port. The `ServerAlive` options make a dead tunnel exit instead of hanging.
+- Check it: `curl http://localhost:11434/api/tags` lists the models on the remote server.
+- The default `internalLlm.apiUrl` (`http://localhost:11434/v1/chat/completions`) already uses the tunnel.
+- Set `internalLlm.model` to a name from that list. The model must support tool calling for file tools and MCP.
+
+## Streaming and chat UI
+- Replies appear as they are generated. If the server answers with plain JSON, the whole reply is shown at once.
+- Your messages are on the right, the assistant (with tool cards and approvals) on the left.
+- **Stop** cancels the request. Partial replies are kept in the saved context.
+- Connection errors and 429/502/503/504 are retried (3 attempts) if no text has arrived yet.
+- A stream that is silent for 2 minutes (10 minutes before the first data) or ends early is reported as an error.
+- Stop gives up waiting on an MCP tool, but the MCP server may still finish the call.
+- Tests: `node test/smoke.js`, `node test/stream.js`, `node test/ui.js`.
 
 ## Smarter behavior (v0.2)
 - **Tool guards:** `create_file` rejects empty/non-string content, so the model must retry with real content.
@@ -78,4 +87,38 @@ docker exec ollama ollama pull llama3.2:3b
   - Each request also includes your project file tree and recent actions.
 - **Commands:** `Open project memory`, `Clear project memory`, `New chat` (keeps memory).
 - **Setting:** `internalLlm.temperature` (default 0.2) for more reliable tool use.
-- `node test/e2e.js` runs a real chat against Ollama (VS Code mocked); needs Docker `--network host`.
+- `node test/e2e.js` runs a real chat against the model through the tunnel (VS Code mocked). Set `LLM_MODEL` to pick the model.
+
+## Context compression
+The full chat is kept on disk in `.llm-context/conversation.json`. Each request loads only what fits in `internalLlm.contextWindow` (default 4096 tokens):
+
+| Part | What is sent |
+|---|---|
+| Recent turns | As many as fit (up to `maxHistoryMessages`). Older code blocks become one-line placeholders. |
+| Summary | Older turns, summarized in the background after a reply. Sending a new message interrupts it. |
+| Recall | Up to 3 older turns that match the question (BM25 keyword search, no extra model). |
+| Memory, file tree, actions | Each has a token cap. Long memory keeps matching notes, then the newest. |
+| Tool results | During a turn, older results are removed first, then history, then long text is cut. |
+
+- Part of the window is reserved for the reply.
+- Token counts are estimates. The chat header shows the estimate for each request.
+- Recall matches words, not meaning: a question using different words may miss an old turn.
+- `read_file` accepts `start_line` / `end_line` for large files.
+- Larger window: raise it on the Ollama server (`OLLAMA_CONTEXT_LENGTH=8192`), check `context_length` in `/api/ps`, then set `internalLlm.contextWindow` to match. It needs more memory.
+- Test: `node test/context.js`.
+
+## Approval mode and no-rewrite behavior
+- Picker in the chat panel: **Manual** asks before writes, commands and MCP tools. **Auto-write** creates and edits project files without asking. Commands, MCP tools and files under `.git`, `.vscode`, `.llm-context` still ask.
+- If the model prints code instead of calling a tool, the extension saves that code (it does not ask the model again). This needs one clear file name and one matching, complete code block. Replacing an existing file this way always asks.
+- If it cannot tell which file is meant, send `save it as <file name>`.
+- A successful write cannot be repeated in the same turn. This replaces the old auto-retry described above.
+- Test: `node test/loop.js`.
+
+## Releasing (GitHub Actions)
+`.github/workflows/release.yml` tests and builds the `.vsix` on pushes to `main`, on pull requests and on manual runs (download it from the run's **Artifacts**).
+To publish a release, set `version` in `package.json`, commit, then:
+```bash
+git tag v0.2.0        # must match the version
+git push origin main v0.2.0
+```
+Install: `code --install-extension internal-llm-assistant-<version>.vsix`

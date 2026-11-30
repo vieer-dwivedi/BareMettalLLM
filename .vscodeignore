@@ -2,3 +2,6 @@
 .gitignore
 progress.md
 test/**
+.github/**
+.llm-context/**
+*.vsix

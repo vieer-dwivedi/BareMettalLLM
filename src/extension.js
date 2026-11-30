@@ -24,6 +24,9 @@ function activate(context) {
 
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('internalLlm.mcpServers')) loadMcp();
+      if (e.affectsConfiguration('internalLlm.approvalMode') || e.affectsConfiguration('internalLlm.autoApprove'))
+        provider.sendApprovalMode();
+      if (e.affectsConfiguration('internalLlm.model') || e.affectsConfiguration('internalLlm.apiUrl')) provider.sendModels();
     }),
 
     vscode.commands.registerCommand('internalLlm.openChat', () =>
@@ -32,6 +35,8 @@ function activate(context) {
 
     vscode.commands.registerCommand('internalLlm.newChat', async () => {
       try {
+        // Finish a running reply first, otherwise it would save the old chat again after clearing.
+        await provider.abortAndWait();
         await ctx.clearContext();
         await provider.reset();
       } catch (err) {

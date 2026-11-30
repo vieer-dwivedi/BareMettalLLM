@@ -10,47 +10,123 @@ body {
   background: var(--vscode-sideBar-background);
 }
 
+[hidden] {
+  display: none !important;
+}
+
 #info {
   padding: 4px 10px;
   font-size: 11px;
   opacity: 0.7;
-  border-bottom: 1px solid var(--vscode-panel-border);
+  border-bottom: 1px solid var(--vscode-panel-border, transparent);
+}
+
+#main {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 #chat {
   flex: 1;
   overflow-y: auto;
-  padding: 10px;
+  overflow-x: hidden;
+  padding: 12px 10px;
 }
 
-.msg {
-  margin-bottom: 12px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  line-height: 1.45;
-  word-wrap: break-word;
+#empty {
+  margin-top: 20vh;
+  text-align: center;
+  opacity: 0.7;
+  line-height: 1.5;
 }
 
-.msg .who {
+#empty .logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 10px;
+  border-radius: 50%;
+  font-weight: 700;
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+}
+
+/* ---------- turns ---------- */
+
+.turn {
+  display: flex;
+  margin-bottom: 14px;
+}
+
+.turn.user {
+  justify-content: flex-end;
+  padding-left: 15%;
+}
+
+.turn.agent {
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.avatar {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--vscode-badge-foreground);
+  background: var(--vscode-badge-background);
+}
+
+.stack {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.who {
   font-size: 11px;
   font-weight: 600;
   opacity: 0.7;
-  margin-bottom: 4px;
-  text-transform: uppercase;
 }
 
-.msg.user {
-  background: var(--vscode-input-background);
-  border: 1px solid var(--vscode-input-border, transparent);
+.bubble {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  padding: 8px 11px;
+  border-radius: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
-.msg.assistant {
-  background: transparent;
+.turn.user .bubble {
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+  border-bottom-right-radius: 3px;
 }
 
-.msg.error {
+.turn.agent .bubble {
+  background: var(--vscode-editorWidget-background);
+  border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, transparent));
+  border-top-left-radius: 3px;
+}
+
+.turn.agent .bubble.error {
   background: var(--vscode-inputValidation-errorBackground);
-  border: 1px solid var(--vscode-inputValidation-errorBorder);
+  border-color: var(--vscode-inputValidation-errorBorder);
 }
 
 .txt {
@@ -58,21 +134,44 @@ body {
 }
 
 pre {
+  max-width: 100%;
+  box-sizing: border-box;
   margin: 6px 0;
   padding: 8px;
   overflow-x: auto;
   background: var(--vscode-textCodeBlock-background);
-  border-radius: 4px;
+  border-radius: 6px;
   font-family: var(--vscode-editor-font-family);
   font-size: var(--vscode-editor-font-size);
+  overflow-wrap: normal;
+}
+
+/* ---------- streaming cursor ---------- */
+
+.bubble.streaming > .txt:last-child::after,
+.bubble.streaming > pre:last-child > code::after {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: currentColor;
+  animation: blink 1s steps(2, start) infinite;
+}
+
+/* ---------- tool cards, approvals, notes ---------- */
+
+.tool,
+.approval {
+  align-self: stretch;
 }
 
 .tool {
-  margin-bottom: 10px;
   padding: 6px 8px;
   border-left: 3px solid var(--vscode-focusBorder);
   background: var(--vscode-editorWidget-background);
-  border-radius: 3px;
+  border-radius: 6px;
   font-size: 12px;
 }
 
@@ -81,12 +180,33 @@ pre {
 }
 
 .tool.error,
-.tool.denied {
+.tool.denied,
+.tool.stopped {
   border-left-color: var(--vscode-errorForeground);
 }
 
 .tool .head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
   font-weight: 600;
+}
+
+.tool .name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tool .badge {
+  flex: none;
+  font-size: 10px;
+  font-weight: 400;
+  text-transform: uppercase;
+  opacity: 0.75;
+}
+
+.tool.running .badge {
+  animation: pulse 1.2s ease-in-out infinite;
 }
 
 .tool .args,
@@ -94,6 +214,7 @@ pre {
   margin-top: 3px;
   opacity: 0.8;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-family: var(--vscode-editor-font-family);
   font-size: 11px;
   max-height: 120px;
@@ -101,16 +222,16 @@ pre {
 }
 
 .approval {
-  margin-bottom: 12px;
   padding: 8px;
   border: 1px solid var(--vscode-editorWarning-foreground);
-  border-radius: 4px;
+  border-radius: 8px;
   background: var(--vscode-editorWidget-background);
 }
 
 .approval .title {
   font-weight: 600;
   margin-bottom: 4px;
+  overflow-wrap: anywhere;
 }
 
 .approval pre {
@@ -118,25 +239,70 @@ pre {
   overflow: auto;
 }
 
-.approval .row {
-  display: flex;
-  gap: 6px;
+.note {
+  font-size: 11px;
+  font-style: italic;
+  opacity: 0.65;
 }
+
+/* ---------- typing indicator ---------- */
+
+#typing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px 34px;
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.dots {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: bounce 1.2s ease-in-out infinite;
+}
+
+.dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+#jump {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+  border-radius: 12px;
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3));
+}
+
+/* ---------- input bar ---------- */
 
 #bar {
   padding: 8px 10px;
-  border-top: 1px solid var(--vscode-panel-border);
+  border-top: 1px solid var(--vscode-panel-border, transparent);
 }
 
 #input {
+  display: block;
   width: 100%;
   box-sizing: border-box;
-  resize: vertical;
-  padding: 6px;
+  resize: none;
+  overflow-y: auto;
+  padding: 8px;
   color: var(--vscode-input-foreground);
   background: var(--vscode-input-background);
   border: 1px solid var(--vscode-input-border, transparent);
-  border-radius: 3px;
+  border-radius: 8px;
   font-family: inherit;
   font-size: inherit;
 }
@@ -151,12 +317,59 @@ pre {
   margin-top: 6px;
 }
 
+.spacer {
+  flex: 1;
+}
+
+.row button {
+  flex: none;
+  white-space: nowrap;
+}
+
+#model {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 55%;
+  padding: 3px 4px;
+  color: var(--vscode-dropdown-foreground);
+  background: var(--vscode-dropdown-background);
+  border: 1px solid var(--vscode-dropdown-border, transparent);
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+
+#approval {
+  flex: none;
+  padding: 3px 4px;
+  color: var(--vscode-dropdown-foreground);
+  background: var(--vscode-dropdown-background);
+  border: 1px solid var(--vscode-dropdown-border, transparent);
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+#approval.auto {
+  border-color: var(--vscode-editorWarning-foreground);
+}
+
+#bar .row {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+#model:disabled {
+  opacity: 0.5;
+}
+
 button {
   padding: 4px 12px;
   color: var(--vscode-button-foreground);
   background: var(--vscode-button-background);
   border: none;
-  border-radius: 2px;
+  border-radius: 4px;
   cursor: pointer;
 }
 
@@ -169,18 +382,73 @@ button.secondary {
   background: var(--vscode-button-secondaryBackground);
 }
 
+button.secondary:hover {
+  background: var(--vscode-button-secondaryHoverBackground);
+}
+
 button:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
-[hidden] {
-  display: none !important;
+/* ---------- animations ---------- */
+
+.turn.enter,
+.stack > .enter {
+  animation: rise 0.22s ease-out;
 }
 
-.note {
-  margin-bottom: 8px;
-  font-size: 11px;
-  font-style: italic;
-  opacity: 0.65;
+.turn.user.enter {
+  animation-name: from-right;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@keyframes from-right {
+  from {
+    opacity: 0;
+    transform: translate(16px, 6px);
+  }
+}
+
+@keyframes blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+@keyframes bounce {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+body.vscode-reduce-motion *,
+body.vscode-reduce-motion *::after {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::after {
+    animation: none !important;
+  }
 }

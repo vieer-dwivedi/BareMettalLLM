@@ -1,5 +1,5 @@
-// End-to-end test against a real Ollama (VS Code is mocked):
-//   docker run --rm --network host -v "$PWD":/w -w /w node:20-alpine node test/e2e.js
+// End-to-end test against a real Ollama, e.g. through an SSH tunnel (VS Code is mocked):
+//   LLM_MODEL=<model> node test/e2e.js
 const Module = require('module');
 const fs = require('fs');
 const os = require('os');

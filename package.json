@@ -2,7 +2,7 @@
   "name": "internal-llm-assistant",
   "displayName": "Internal LLM Assistant",
   "description": "Copilot-style chat for an internal LLM with file tools, MCP support and project-local context.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "local",
   "engines": {
     "vscode": "^1.85.0"
@@ -43,11 +43,11 @@
         "internalLlm.apiUrl": {
           "type": "string",
           "default": "http://localhost:11434/v1/chat/completions",
-          "description": "Full URL of the LLM chat endpoint (OpenAI-compatible). Default is the local Ollama Docker container. Replace with your internal LLM URL later."
+          "description": "Full URL of the LLM chat endpoint (OpenAI-compatible). The default works with an SSH tunnel to a remote Ollama: ssh -N -L 11434:localhost:11434 user@host"
         },
         "internalLlm.model": {
           "type": "string",
-          "default": "llama3.2:3b",
+          "default": "qwen2.5-coder:7b",
           "description": "Model name sent in the request body."
         },
         "internalLlm.maxHistoryMessages": {
@@ -60,10 +60,26 @@
           "default": "You are a helpful coding assistant.",
           "description": "System prompt sent with every request."
         },
+        "internalLlm.approvalMode": {
+          "type": "string",
+          "enum": ["manual", "autoWrite"],
+          "enumDescriptions": [
+            "Ask before every file write, command and MCP tool.",
+            "Create and edit workspace files without asking. Commands and MCP tools still ask."
+          ],
+          "default": "manual",
+          "scope": "application",
+          "description": "Approval for file writes. Can also be changed in the chat panel."
+        },
         "internalLlm.autoApprove": {
           "type": "boolean",
           "default": false,
           "description": "If true, file writes, shell commands and MCP tools run without asking. Leave off unless you trust the model."
+        },
+        "internalLlm.contextWindow": {
+          "type": "number",
+          "default": 4096,
+          "description": "Context size (tokens) the LLM server actually uses. The extension keeps each request within it. For Ollama, see context_length in /api/ps."
         },
         "internalLlm.maxToolSteps": {
           "type": "number",

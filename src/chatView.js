@@ -1,6 +1,9 @@
 const vscode = require('vscode');
-const { callLlm } = require('./llm');
+const { callLlm, listModels } = require('./llm');
 const ctx = require('./context');
+const compress = require('./compress');
+const path = require('path');
+const { recoverWrite, codeBlocks } = require('./recover');
 const { getBuiltinTools, toOpenAiDef, workspaceTree } = require('./tools');
 
 const RULES = `You are a coding assistant in VS Code with tools to read, list, create and edit files, run shell commands, and save notes with "remember".
@@ -13,14 +16,6 @@ RULES:
 6. When done, reply in 1-2 sentences naming the file. Do not repeat the file in chat.
 7. Use the project info below; do not ask for what is already there.`;
 
-// Keep the prompt small: small models on CPU process only ~30 tokens/s.
-const MAX_MSG_CHARS = 1500;
-const MAX_MEMORY_CHARS = 1200;
-const clipMsg = (s) => {
-  s = String(s ?? '');
-  return s.length > MAX_MSG_CHARS ? s.slice(0, MAX_MSG_CHARS) + '\n...(truncated)' : s;
-};
-
 // "create a python file ...", "write list.py", "update the script ..." -> the model must use tools.
 const CHANGE_INTENT =
   /\b(create|make|write|generate|save|build|add|edit|update|modify|fix|change|rename)\b[^\n]{0,80}\b(file|script|module|program|\w+\.(py|js|ts|jsx|tsx|md|json|html|css|txt|yaml|yml|sh|java|c|cpp|go|rs))\b/i;
@@ -31,8 +26,65 @@ const MEMORY_PREFIX = /^\s*(please\s+)?(remember( that)?|note that|keep in mind(
 // The model says it changed a file.
 const CLAIM = /\b(created|updated|wrote|written|modified|edited|saved|added|renamed|deleted)\b[^.\n]{0,100}(\.\w{1,5}\b|\bfile\b)/i;
 
-const NUDGE =
-  'Nothing has been written to disk yet. Do not just show code in chat. Call the create_file tool (or read_file then edit_file) now, with the COMPLETE file content.';
+// "save it as app.py" can refer to code from the previous reply.
+const SAVE_PREVIOUS = /^\s*(please\s+)?(save|write|put)\b[^\n]{0,30}\b(it|this|that|the code)\b/i;
+
+const WRITE_TOOLS = new Set(['create_file', 'edit_file']);
+// Files here can make the editor or git run commands, so they are never written without asking.
+const PROTECTED_DIRS = new Set(['.git', '.vscode', '.llm-context']);
+
+function needsApproval(tool, args) {
+  const cfg = vscode.workspace.getConfiguration('internalLlm');
+  if (cfg.get('autoApprove', false) || tool.readOnly) return false;
+  if (cfg.get('approvalMode', 'manual') !== 'autoWrite' || !WRITE_TOOLS.has(tool.name)) return true;
+  const parts = path.normalize(String(args.path || '')).split(/[\\/]/);
+  return parts.some((part) => PROTECTED_DIRS.has(part.toLowerCase()));
+}
+
+// Streamed tokens are grouped so the webview is not flooded with one message per token.
+const FLUSH_MS = 40;
+
+/** Resolve/reject with the promise, but give up immediately if the user presses Stop. */
+function abortable(promise, signal) {
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(Object.assign(new Error('Stopped'), { name: 'AbortError' }));
+    if (signal?.aborted) {
+      promise.catch(() => {});
+      return stop();
+    }
+    signal?.addEventListener('abort', stop, { once: true });
+    promise.then(resolve, reject).finally(() => signal?.removeEventListener('abort', stop));
+  });
+}
+
+/** Tool arguments cut off mid-stream would make the next request invalid: replace them in history. */
+function safeToolCalls(calls) {
+  return calls.map((c) => {
+    try {
+      JSON.parse(c.function.arguments || '{}');
+      return c;
+    } catch {
+      return { ...c, function: { ...c.function, arguments: '{}' } };
+    }
+  });
+}
+
+/**
+ * Keys that identify a repeated tool call: the exact call, and for create_file also the target,
+ * so a model cannot keep rewriting the same file.
+ */
+function repeatKeys(call) {
+  const name = call.function?.name;
+  const keys = [`${name}:${call.function?.arguments}`];
+  if (name === 'create_file') {
+    try {
+      keys.push(`file:${path.normalize(JSON.parse(call.function.arguments).path).replace(/^[\\/]/, '')}`);
+    } catch {
+      /* invalid arguments are reported by runTool */
+    }
+  }
+  return keys;
+}
 
 class ChatViewProvider {
   constructor(extensionUri, mcp, output) {
@@ -41,8 +93,13 @@ class ChatViewProvider {
     this.output = output;
     this.view = null;
     this.busy = false;
-    this.stopRequested = false;
+    this.controller = null;
+    this.current = null; // promise of the running turn
+    this.turnLog = null; // what the running turn has shown, to restore a re-created webview
+    this.userText = '';
+    this.summaryJob = null;
     this.approvalId = 0;
+    this.streamId = 0;
     this.pending = new Map();
   }
 
@@ -52,12 +109,62 @@ class ChatViewProvider {
       enableScripts: true,
       localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'media')]
     };
+    view.webview.onDidReceiveMessage((m) =>
+      this.onMessage(m).catch((err) => {
+        this.output.appendLine(`ERROR: ${err.message}`);
+        this.post({ type: 'error', text: err.message });
+      })
+    );
+    view.onDidDispose?.(() => {
+      if (this.view === view) this.view = null;
+    });
     view.webview.html = this.html(view.webview);
-    view.webview.onDidReceiveMessage((m) => this.onMessage(m));
   }
 
   post(msg) {
-    this.view?.webview.postMessage(msg);
+    this.record(msg);
+    // The view can be closed while a turn is still running.
+    try {
+      this.view?.webview.postMessage(msg)?.then?.(undefined, () => {});
+    } catch {
+      this.view = null;
+    }
+  }
+
+  record(msg) {
+    const log = this.turnLog;
+    if (!log) return;
+    const find = (type) => log.findIndex((x) => x.type === type && x.id === msg.id);
+    switch (msg.type) {
+      case 'stream_start':
+        log.push({ type: 'stream', id: msg.id, text: '', ended: false });
+        break;
+      case 'delta':
+      case 'stream_end':
+      case 'stream_discard': {
+        const i = find('stream');
+        if (i < 0) break;
+        if (msg.type === 'delta') log[i].text += msg.text;
+        else if (msg.type === 'stream_discard') log.splice(i, 1);
+        else {
+          log[i].ended = true;
+          if (msg.text !== undefined) log[i].text = msg.text;
+        }
+        break;
+      }
+      case 'tool': {
+        const i = find('tool');
+        if (i < 0) log.push(msg);
+        else log[i] = msg;
+        break;
+      }
+      case 'approval':
+      case 'assistant':
+      case 'note':
+      case 'error':
+        log.push(msg);
+        break;
+    }
   }
 
   async onMessage(m) {
@@ -65,6 +172,20 @@ class ChatViewProvider {
       case 'ready':
         await this.sendHistory();
         this.sendInfo();
+        this.sendApprovalMode();
+        await this.sendModels();
+        break;
+      case 'setApprovalMode':
+        await this.setApprovalMode(m.value);
+        break;
+      case 'refreshModels':
+        await this.sendModels();
+        break;
+      case 'setModel':
+        await this.setModel(m.model);
+        break;
+      case 'new':
+        await vscode.commands.executeCommand('internalLlm.newChat');
         break;
       case 'send':
         if (m.text && m.text.trim()) await this.handle(m.text.trim());
@@ -73,15 +194,75 @@ class ChatViewProvider {
         const resolve = this.pending.get(m.id);
         if (resolve) {
           this.pending.delete(m.id);
+          if (this.turnLog) this.turnLog = this.turnLog.filter((x) => !(x.type === 'approval' && x.id === m.id));
           resolve(!!m.ok);
         }
         break;
       }
       case 'stop':
-        this.stopRequested = true;
-        for (const r of this.pending.values()) r(false);
-        this.pending.clear();
+        this.stop();
         break;
+    }
+  }
+
+  stop() {
+    this.controller?.abort();
+    for (const r of this.pending.values()) r(false);
+    this.pending.clear();
+  }
+
+  /** Fill the model dropdown. If the server is unreachable, keep showing the configured model. */
+  async sendModels() {
+    let models = [];
+    let error = '';
+    try {
+      models = await listModels();
+    } catch (err) {
+      error = err.message;
+    }
+    // Read the setting after the request, so a choice made meanwhile is not undone.
+    const selected = vscode.workspace.getConfiguration('internalLlm').get('model') || '';
+    this.post({ type: 'models', models, selected, error });
+  }
+
+  async setModel(model) {
+    if (typeof model !== 'string' || !model) return;
+    const cfg = vscode.workspace.getConfiguration('internalLlm');
+    // A workspace setting would override the user setting, so update the one in effect.
+    const target =
+      cfg.inspect('model')?.workspaceValue !== undefined
+        ? vscode.ConfigurationTarget.Workspace
+        : vscode.ConfigurationTarget.Global;
+    try {
+      await cfg.update('model', model, target);
+    } catch (err) {
+      await this.sendModels();
+      throw err;
+    }
+  }
+
+  sendApprovalMode() {
+    const cfg = vscode.workspace.getConfiguration('internalLlm');
+    const value = cfg.get('autoApprove', false) ? 'all' : cfg.get('approvalMode', 'manual');
+    this.post({ type: 'approvalMode', value });
+  }
+
+  async setApprovalMode(value) {
+    if (value !== 'manual' && value !== 'autoWrite') return;
+    const cfg = vscode.workspace.getConfiguration('internalLlm');
+    try {
+      await cfg.update('approvalMode', value, vscode.ConfigurationTarget.Global);
+      // The older "approve everything" switch would override the choice.
+      if (cfg.get('autoApprove', false)) {
+        const inWorkspace = cfg.inspect('autoApprove')?.workspaceValue !== undefined;
+        await cfg.update(
+          'autoApprove',
+          false,
+          inWorkspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global
+        );
+      }
+    } finally {
+      this.sendApprovalMode();
     }
   }
 
@@ -97,14 +278,40 @@ class ChatViewProvider {
     } catch {
       /* no folder open */
     }
+    // Everything below is synchronous, so no streamed text can slip in between.
+    const log = this.turnLog;
+    this.turnLog = null; // do not record the replay itself
     this.post({ type: 'history', messages });
+    if (log) {
+      this.post({ type: 'user', text: this.userText });
+      for (const m of log) {
+        if (m.type !== 'stream') {
+          this.post(m);
+          continue;
+        }
+        this.post({ type: 'stream_start', id: m.id });
+        this.post({ type: 'delta', id: m.id, text: m.text });
+        if (m.ended) this.post({ type: 'stream_end', id: m.id, text: m.text });
+      }
+    }
+    this.turnLog = log;
+    this.post({ type: 'busy', value: this.busy });
+  }
+
+  /** Stop the running turn and wait until it has finished saving. */
+  async abortAndWait() {
+    this.stop();
+    await this.current;
+    await this.cancelSummary();
   }
 
   async reset() {
+    await this.abortAndWait();
     await this.sendHistory();
   }
 
   requestApproval(tool, args) {
+    if (this.controller?.signal.aborted) return Promise.resolve(false);
     const id = String(++this.approvalId);
     const d = tool.describe(args);
     this.post({ type: 'approval', id, title: d.title, detail: d.detail });
@@ -112,9 +319,10 @@ class ChatViewProvider {
   }
 
   /** Runs one tool call. Returns { text, ok, readOnly, summary } */
-  async runTool(tools, call) {
+  async runTool(tools, call, { forceApproval = false } = {}) {
     const name = call.function?.name;
     const id = call.id || `call_${Math.random().toString(36).slice(2)}`;
+    const signal = this.controller?.signal;
     const tool = tools.find((t) => t.name === name);
     if (!tool) return { text: `Error: unknown tool "${name}"`, ok: false, readOnly: true, summary: name };
 
@@ -138,24 +346,42 @@ class ChatViewProvider {
     this.post({ type: 'tool', ...base, status: 'running' });
 
     try {
-      const auto = vscode.workspace.getConfiguration('internalLlm').get('autoApprove', false);
-      if (!tool.readOnly && !auto) {
+      if (forceApproval || needsApproval(tool, args)) {
         const ok = await this.requestApproval(tool, args);
-        if (!ok) {
-          this.post({ type: 'tool', ...base, status: 'denied' });
+        if (!ok || signal?.aborted) {
+          this.post({ type: 'tool', ...base, status: signal?.aborted ? 'stopped' : 'denied' });
           return { text: 'The user denied this action.', ok: false, readOnly: tool.readOnly, summary };
         }
       }
-      const out = String(await tool.run(args));
+      if (signal?.aborted) throw Object.assign(new Error('Stopped'), { name: 'AbortError' });
+      const out = String(await abortable(Promise.resolve(tool.run(args, { signal })), signal));
       this.post({ type: 'tool', ...base, status: 'done', result: out.slice(0, 1500) });
       return { text: out.slice(0, 20000), ok: true, readOnly: tool.readOnly, summary };
     } catch (err) {
-      this.post({ type: 'tool', ...base, status: 'error', result: err.message });
+      this.post({ type: 'tool', ...base, status: err.name === 'AbortError' ? 'stopped' : 'error', result: err.message });
       return { text: `Error: ${err.message}`, ok: false, readOnly: tool.readOnly, summary };
     }
   }
 
-  async buildSystem(state, windowMsgs) {
+  /** Write code taken from a reply. Replacing an existing file always asks, even in auto mode. */
+  async saveRecovered(tools, { path: file, content }) {
+    let exists = false;
+    try {
+      const root = vscode.workspace.workspaceFolders[0].uri;
+      await vscode.workspace.fs.stat(vscode.Uri.joinPath(root, file));
+      exists = true;
+    } catch {
+      /* new file */
+    }
+    const call = {
+      id: `recovered_${Date.now()}`,
+      function: { name: 'create_file', arguments: JSON.stringify({ path: file, content, overwrite: exists }) }
+    };
+    return this.runTool(tools, call, { forceApproval: exists });
+  }
+
+  /** Project facts for the prompt. compress.buildContext decides how much of each is sent. */
+  async projectInfo() {
     const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
     const folderName = root.split(/[\\/]/).filter(Boolean).pop() || 'workspace';
     let tree = '';
@@ -167,70 +393,149 @@ class ChatViewProvider {
     }
     try {
       memory = await ctx.loadMemory();
-      // Keep the newest notes if memory is long.
-      if (memory.length > MAX_MEMORY_CHARS) memory = memory.slice(-MAX_MEMORY_CHARS).replace(/^[^\n]*\n/, '');
     } catch {
       /* ignore */
     }
-    const recent = windowMsgs.flatMap((m) => m.actions || []).slice(-8);
-    return [
-      RULES,
-      `Workspace folder: ${folderName} (all paths are relative to it)`,
-      tree && `Project files:\n${tree}`,
-      memory && `Project memory (saved notes):\n${memory}`,
-      state.summary && `Summary of earlier conversation:\n${state.summary}`,
-      recent.length && `Actions you took earlier in this conversation:\n- ${recent.join('\n- ')}`
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    return { folder: `Workspace folder: ${folderName} (all paths are relative to it)`, tree, memory };
   }
 
-  /** Fold old messages into a short rolling summary so context is not lost. */
-  async maybeSummarize(state, maxHistory) {
-    const unsummarized = state.messages.length - state.summarizedCount;
-    if (unsummarized <= maxHistory + 10) return;
-    const upto = state.messages.length - maxHistory;
-    const chunk = state.messages
-      .slice(state.summarizedCount, upto)
-      .map((m) => `${m.role}: ${m.content}${m.actions?.length ? ` [actions: ${m.actions.join('; ')}]` : ''}`)
-      .join('\n')
-      .slice(0, 12000);
+  /** Fold turns that left the recent window into the summary. Runs after the reply, without blocking input. */
+  startSummary(state, windowStart, contextWindow) {
+    if (windowStart - state.summarizedCount < 4) return;
+    const controller = new AbortController();
+    const promise = this.summarize(state, windowStart, contextWindow, controller.signal).catch((err) => {
+      if (err.name !== 'AbortError') this.output.appendLine('Summary failed: ' + err.message);
+    });
+    this.summaryJob = { controller, promise };
+  }
+
+  async cancelSummary() {
+    const job = this.summaryJob;
+    this.summaryJob = null;
+    job?.controller.abort();
+    await job?.promise;
+  }
+
+  async summarize(state, windowStart, contextWindow, signal) {
+    // Take only as many messages as fit in one request; the rest is handled next time.
+    const room = Math.floor(compress.limits(contextWindow).input * 0.6);
+    let chunk = '';
+    let upto = state.summarizedCount;
+    while (upto < windowStart) {
+      const m = state.messages[upto];
+      const did = m.actions?.length ? ` [actions: ${m.actions.join('; ')}]` : '';
+      const line = `${m.role}: ${compress.headTail(compress.stripCode(m.content), 150)}${did}\n`;
+      if (chunk && compress.tokens(chunk + line) > room) break;
+      chunk += line;
+      upto++;
+    }
+    const r = await callLlm(
+      [
+        {
+          role: 'user',
+          content:
+            'Update the running summary of a coding chat. Use these headings and short bullet points: Goal, Decisions, Files, Preferences, Open tasks. ' +
+            'Keep exact file names and identifiers. Drop anything outdated. Max 180 words. Reply with the summary only.\n\n' +
+            `Previous summary:\n${state.summary || '(none)'}\n\nNew messages:\n${chunk}`
+        }
+      ],
+      [],
+      '',
+      { signal, maxTokens: 400 }
+    );
+    const summary = (r.content || '').trim();
+    if (!summary || signal.aborted) return;
+    const latest = await ctx.loadState();
+    if (signal.aborted || latest.messages.length < upto) return;
+    latest.summary = summary;
+    latest.summarizedCount = upto;
+    await ctx.saveState(latest);
+  }
+
+  /** One streamed LLM request. A chat bubble is opened as soon as visible text arrives. */
+  async streamStep(convo, defs, system, signal, maxTokens) {
+    let id = null;
+    let text = '';
+    let queued = '';
+    let timer = null;
+    const flush = () => {
+      clearTimeout(timer);
+      timer = null;
+      if (id && queued) this.post({ type: 'delta', id, text: queued });
+      queued = '';
+    };
+    const discard = () => {
+      flush();
+      if (id) this.post({ type: 'stream_discard', id });
+      id = null;
+      text = '';
+    };
+
     try {
-      this.post({ type: 'note', text: 'Summarizing older history...' });
-      const r = await callLlm(
-        [
-          {
-            role: 'user',
-            content:
-              'Update the running summary of a coding chat. Keep key facts, decisions, file names, user preferences and unfinished tasks. Max 200 words. Reply with the summary only.\n\n' +
-              `Previous summary:\n${state.summary || '(none)'}\n\nNew messages:\n${chunk}`
+      const msg = await callLlm(convo, defs, system, {
+        signal,
+        maxTokens,
+        onDelta: (piece) => {
+          text += piece;
+          if (!id) {
+            if (!text.trim()) return;
+            id = `s${++this.streamId}`;
+            this.post({ type: 'stream_start', id });
+            queued = text;
+            flush();
+            return;
           }
-        ],
-        [],
-        ''
-      );
-      if (r.content && r.content.trim()) {
-        state.summary = r.content.trim();
-        state.summarizedCount = upto;
-        await ctx.saveState(state);
-      }
+          queued += piece;
+          if (!timer) timer = setTimeout(flush, FLUSH_MS);
+        },
+        onRetry: (reason) => {
+          discard();
+          this.post({ type: 'note', text: reason });
+        }
+      });
+      flush();
+      return { msg, streamId: id, discard };
     } catch (err) {
-      this.output.appendLine('Summary failed: ' + err.message);
+      // Keep what was already received on screen.
+      flush();
+      if (id) this.post({ type: 'stream_end', id });
+      err.partial = text;
+      throw err;
     }
   }
 
-  async handle(text) {
-    if (this.busy) return;
+  handle(text) {
+    if (this.busy) return Promise.resolve();
     this.busy = true;
-    this.stopRequested = false;
+    this.controller = new AbortController();
+    this.userText = text;
+    this.turnLog = [];
+    this.current = this.runTurn(text, this.controller.signal);
+    return this.current;
+  }
+
+  async runTurn(text, signal) {
     this.post({ type: 'busy', value: true });
+    let state = null;
+    let saved = false;
+    const actions = [];
+
+    const save = async (reply) => {
+      const ts = new Date().toISOString();
+      state.messages.push({ role: 'user', content: text, ts }, { role: 'assistant', content: reply, actions, ts });
+      saved = true;
+      await ctx.saveState(state);
+      this.turnLog = null; // the turn is now part of the saved history
+    };
 
     try {
+      // A background summary would compete for the model and the context file.
+      await this.cancelSummary();
       const cfg = vscode.workspace.getConfiguration('internalLlm');
       const maxHistory = cfg.get('maxHistoryMessages', 20);
       const maxSteps = cfg.get('maxToolSteps', 15);
 
-      const state = await ctx.loadState();
+      state = await ctx.loadState();
 
       // Explicit memory requests are handled by code: fast and reliable even with small models.
       if (text.length <= 300 && MEMORY_CUE.test(text) && !text.trim().endsWith('?') && !CHANGE_INTENT.test(text)) {
@@ -244,54 +549,126 @@ class ChatViewProvider {
           { role: 'assistant', content: reply, actions: ['Remember: ' + note.slice(0, 120)], ts: ts0 }
         );
         await ctx.saveState(state);
+        this.turnLog = null;
         return;
       }
-      const windowMsgs = state.messages.slice(state.summarizedCount).slice(-maxHistory);
-      const convo = [...windowMsgs.map((m) => ({ role: m.role, content: clipMsg(m.content) })), { role: 'user', content: text }];
-
       const tools = [...getBuiltinTools(), ...this.mcp.tools];
       const defs = tools.map(toOpenAiDef);
-      const system = await this.buildSystem(state, windowMsgs);
+      const contextWindow = cfg.get('contextWindow', 4096);
+      // Sent with every request: the configured system prompt and the tool definitions.
+      const fixedTokens = compress.tokens(cfg.get('systemPrompt')) + compress.tokens(JSON.stringify(defs));
+      const context = compress.buildContext({
+        text,
+        state,
+        ...(await this.projectInfo()),
+        rules: RULES,
+        fixedTokens,
+        contextWindow,
+        maxHistory
+      });
+      const { system, history } = context;
+      const convo = [...history, { role: 'user', content: context.userContent }];
+      const messageBudget = context.inputBudget - fixedTokens - compress.tokens(system);
+      if (compress.tokens(context.userContent) > messageBudget) {
+        this.post({
+          type: 'note',
+          text: 'This request is close to or over the context limit. Shorten it, use fewer MCP tools, or raise the server context size.'
+        });
+      }
 
-      const actions = [];
       let wrote = false;
-      let nudges = 0;
+      let repeats = 0;
+      const succeeded = new Set(); // writes that worked in this turn
+      const failures = new Map();
       let final = '';
+      let finalStream = null;
+      let posted = false; // the final reply is already on screen
       let finished = false;
 
       for (let step = 0; step < maxSteps; step++) {
-        if (this.stopRequested) {
+        if (signal.aborted) {
           final = '(stopped)';
           finished = true;
           break;
         }
-        const msg = await callLlm(convo, defs, system);
+        const sending = compress.fitConvo(convo, history.length, messageBudget);
+        const promptTokens = fixedTokens + compress.tokens(system) + compress.totalTokens(sending);
+        const size = (n) => (n / 1000).toFixed(1) + 'k';
+        this.post({
+          type: 'context',
+          text: `Context ~${size(promptTokens)} of ${size(compress.limits(contextWindow).window)} tokens | ${context.stats.recent} recent | ${context.stats.recalled} recalled`
+        });
+        const { msg, streamId, discard } = await this.streamStep(
+          sending,
+          defs,
+          system,
+          signal,
+          compress.replyTokens(contextWindow, promptTokens)
+        );
 
         if (msg.tool_calls && msg.tool_calls.length) {
-          convo.push({ role: 'assistant', content: msg.content ?? null, tool_calls: msg.tool_calls });
-          if (msg.content) this.post({ type: 'assistant', text: msg.content });
+          convo.push({ role: 'assistant', content: msg.content ?? null, tool_calls: safeToolCalls(msg.tool_calls) });
+          if (streamId) this.post({ type: 'stream_end', id: streamId });
           for (const call of msg.tool_calls) {
+            if (signal.aborted) break;
+            const keys = repeatKeys(call);
+            if (keys.some((k) => succeeded.has(k)) || failures.get(keys[0]) >= 2) {
+              repeats++;
+              convo.push({
+                role: 'tool',
+                tool_call_id: call.id,
+                content: 'Not run: this was already tried in this turn. Do not repeat it. Reply with a short summary.'
+              });
+              continue;
+            }
             const r = await this.runTool(tools, call);
             if (r.ok && !r.readOnly) {
               wrote = true;
               actions.push(r.summary);
+              keys.forEach((k) => succeeded.add(k));
+            } else if (!r.ok) {
+              failures.set(keys[0], (failures.get(keys[0]) || 0) + 1);
             }
-            convo.push({ role: 'tool', tool_call_id: call.id || call.function?.name, content: r.text });
+            convo.push({ role: 'tool', tool_call_id: call.id, content: r.text });
+          }
+          // The model keeps asking for the same thing: end the turn instead of looping.
+          if (repeats >= 2) {
+            final = actions.length ? `Done: ${actions.join('; ')}` : 'Stopped: the model kept repeating the same failing action.';
+            finished = true;
+            break;
           }
           continue;
         }
 
         const content = msg.content || '';
-        // The model answered with text only, but the user asked for a file change: make it use the tools.
-        if (!wrote && nudges < 2 && !this.stopRequested && CHANGE_INTENT.test(text) && !QUESTION.test(text)) {
-          nudges++;
-          this.post({ type: 'note', text: 'Model did not write the file. Asking it to use the tools...' });
-          convo.push({ role: 'assistant', content });
-          convo.push({ role: 'user', content: NUDGE });
-          continue;
-        }
         final = content || '(no response)';
+        if (msg.finish_reason === 'length') final += '\n\n(Reply cut off at the length limit. Send "continue" for more.)';
+        finalStream = streamId;
         finished = true;
+
+        // The model showed code instead of calling a tool: keep the reply and save that code.
+        if (!wrote && msg.finish_reason !== 'length' && CHANGE_INTENT.test(text) && !QUESTION.test(text)) {
+          let found = recoverWrite(text, content);
+          if (!found && !codeBlocks(content).length && SAVE_PREVIOUS.test(text)) {
+            const previous = [...state.messages].reverse().find((m) => m.role === 'assistant');
+            found = recoverWrite(text, previous?.content);
+          }
+          if (found) {
+            if (streamId) this.post({ type: 'stream_end', id: streamId });
+            else this.post({ type: 'assistant', text: final });
+            const outcome = await this.saveRecovered(tools, found);
+            if (outcome.ok) {
+              wrote = true;
+              actions.push(outcome.summary);
+            }
+            const note = outcome.ok ? `Saved the code above to ${found.path}.` : `${found.path} was not saved.`;
+            this.post({ type: 'note', text: note });
+            final += `\n\n(${note})`;
+            posted = true;
+          } else if (codeBlocks(content).length) {
+            this.post({ type: 'note', text: 'The code is not saved yet. To save it, send: save it as <file name>' });
+          }
+        }
         break;
       }
       if (!finished) final = `Stopped after ${maxSteps} tool steps. Send another message to continue.`;
@@ -300,17 +677,34 @@ class ChatViewProvider {
         final += '\n\nNote: no file was actually changed in this turn.';
       }
 
-      this.post({ type: 'assistant', text: final });
+      if (!posted) {
+        if (finalStream) this.post({ type: 'stream_end', id: finalStream, text: final });
+        else this.post({ type: 'assistant', text: final });
+      }
 
-      const ts = new Date().toISOString();
-      state.messages.push({ role: 'user', content: text, ts }, { role: 'assistant', content: final, actions, ts });
-      await ctx.saveState(state);
-      await this.maybeSummarize(state, maxHistory);
+      await save(final);
+      this.startSummary(state, context.windowStart, contextWindow);
     } catch (err) {
-      this.output.appendLine(`ERROR: ${err.message}`);
-      this.post({ type: 'error', text: err.message });
+      const stopped = err.name === 'AbortError';
+      if (stopped) {
+        this.post({ type: 'note', text: 'Stopped.' });
+      } else {
+        this.output.appendLine(`ERROR: ${err.message}`);
+        this.post({ type: 'error', text: err.message });
+      }
+      // Keep the question and any partial answer, so the next message has the context.
+      if (state && !saved) {
+        const reason = stopped ? '(stopped)' : '(reply interrupted by an error)';
+        try {
+          await save([err.partial?.trim(), reason].filter(Boolean).join('\n\n'));
+        } catch (saveErr) {
+          this.output.appendLine('Could not save context: ' + saveErr.message);
+        }
+      }
     } finally {
       this.busy = false;
+      this.turnLog = null;
+      this.controller = null;
       this.post({ type: 'busy', value: false });
     }
   }
@@ -329,12 +723,33 @@ class ChatViewProvider {
 </head>
 <body>
   <div id="info"></div>
-  <div id="chat"></div>
+  <div id="main">
+    <div id="chat">
+      <div id="empty">
+        <div class="logo">AI</div>
+        <div>Ask me about your project, or ask me to create and edit files.</div>
+      </div>
+      <div id="messages" role="log"></div>
+      <div id="typing" hidden>
+        <span class="dots"><i></i><i></i><i></i></span>
+        <span id="typing-label" aria-live="polite"></span>
+        <span id="typing-time"></span>
+      </div>
+    </div>
+    <button id="jump" class="secondary" title="Jump to latest" hidden>&#8595; Latest</button>
+  </div>
   <div id="bar">
-    <textarea id="input" rows="3" placeholder="Ask the internal LLM...  (Enter = send, Shift+Enter = new line)"></textarea>
+    <textarea id="input" rows="2" placeholder="Ask the internal LLM...  (Enter = send, Shift+Enter = new line)"></textarea>
     <div class="row">
-      <button id="send">Send</button>
+      <button id="new" class="secondary">New chat</button>
+      <select id="approval" aria-label="Approval mode">
+        <option value="manual">Manual</option>
+        <option value="autoWrite">Auto-write</option>
+      </select>
+      <span class="spacer"></span>
+      <select id="model" aria-label="Model" title="Model"></select>
       <button id="stop" class="secondary" hidden>Stop</button>
+      <button id="send">Send</button>
     </div>
   </div>
   <script nonce="${nonce}" src="${js}"></script>

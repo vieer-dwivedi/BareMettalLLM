@@ -13,7 +13,7 @@ class HttpClient {
     this.nextId = 1;
   }
 
-  async _post(payload, expectId) {
+  async _post(payload, expectId, canReconnect = true) {
     const headers = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
@@ -30,6 +30,15 @@ class HttpClient {
     const sid = res.headers.get('mcp-session-id');
     if (sid) this.sessionId = sid;
 
+    // The server forgot our session (e.g. it restarted): start a new one and resend.
+    if (res.status === 404 && headers['Mcp-Session-Id'] && canReconnect && payload.method !== 'initialize') {
+      await res.text().catch(() => '');
+      this.sessionId = null;
+      const id = this.nextId++;
+      await this._post({ jsonrpc: '2.0', id, method: 'initialize', params: this.initParams }, id, false);
+      await this._post({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }, undefined, false);
+      return this._post(payload, expectId, false);
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 300)}`);
     }
@@ -63,6 +72,7 @@ class HttpClient {
   }
 
   request(method, params) {
+    if (method === 'initialize') this.initParams = params;
     const id = this.nextId++;
     return this._post({ jsonrpc: '2.0', id, method, params }, id);
   }
@@ -89,10 +99,17 @@ class StdioClient {
     });
     this.proc.stdout.on('data', (d) => this._onData(d));
     this.proc.stderr.on('data', (d) => log(String(d).trim()));
+    this.dead = null;
     const fail = (err) => {
-      for (const p of this.pending.values()) p.reject(err);
+      this.dead = err;
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(err);
+      }
       this.pending.clear();
     };
+    // Without a handler, writing to a closed pipe is an uncaught error.
+    this.proc.stdin.on('error', (e) => fail(new Error('MCP process pipe closed: ' + e.message)));
     this.proc.on('error', (e) => fail(new Error('Failed to start: ' + e.message)));
     this.proc.on('exit', (code) => fail(new Error('MCP process exited with code ' + code)));
   }
@@ -126,6 +143,7 @@ class StdioClient {
   }
 
   request(method, params) {
+    if (this.dead) return Promise.reject(this.dead);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -138,6 +156,7 @@ class StdioClient {
   }
 
   async notify(method, params) {
+    if (this.dead) throw this.dead;
     this._send({ jsonrpc: '2.0', method, params });
   }
 
@@ -156,6 +175,7 @@ class McpManager {
     this.clients = [];
     this.tools = [];
     this.servers = [];
+    this.loading = Promise.resolve();
   }
 
   dispose() {
@@ -165,7 +185,13 @@ class McpManager {
     this.servers = [];
   }
 
-  async load(servers) {
+  /** Reloads run one at a time, so two quick reloads cannot register tools twice. */
+  load(servers) {
+    this.loading = this.loading.catch(() => {}).then(() => this._load(servers));
+    return this.loading;
+  }
+
+  async _load(servers) {
     this.dispose();
     const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 

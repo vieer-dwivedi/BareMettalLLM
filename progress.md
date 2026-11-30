@@ -81,3 +81,32 @@ Problem: llama3.2:3b called create_file with empty content, then pasted code in 
 - [x] First e2e run (real Ollama): create file worked with real content (60 chars). Found memory/hallucination issues, then fixed them in code.
 - [ ] Re-run of e2e after fixes SKIPPED by user. Memory short-circuit, edit flow and recall are untested.
 - [ ] Manual test in VS Code (F5)
+
+## Phase 5: Streaming, stability, chat UI (2026-11-30)
+- [x] Streaming replies (SSE), with fallback for non-streaming JSON
+- [x] Stop cancels the request, idle timeouts, safe retries, early stream end is reported
+- [x] Partial reply and question saved on Stop/error; New chat during a reply is safe; running turn restored if the view is re-created
+- [x] MCP: session re-init on 404, stdio pipe errors handled, reloads serialized
+- [x] Chat UI: user right / agent left, animations, typing indicator, streaming cursor, auto-scroll, New chat button
+- [x] Syntax check, smoke.js, stream.js (fake server), ui.js (fake DOM) passed
+- [ ] Manual test in VS Code (F5): look and animations are not visually tested
+- [ ] Test with the real remote model (SSH tunnel was not up)
+
+## Phase 6: Docker Ollama removed
+- Use remote Ollama via `ssh -N -L 11434:localhost:11434 v2team@192.168.8.97` (replaces Phase 3 local setup)
+- Removed container `ollama-vk`. Docker volume `ollama` (models) and image `ollama/ollama` are still on disk.
+
+## Phase 7: Model picker + context compression (2026-11-30)
+- [x] Model dropdown beside Send (user confirmed it works)
+- [x] src/compress.js: token budget, compaction, rolling summary (background), BM25 recall, in-turn fitting
+- [x] Remote server loads qwen2.5-coder:7b with context_length 4096 (CPU); setting internalLlm.contextWindow added
+- [x] Offline tests pass: smoke.js, stream.js, ui.js, context.js
+- [ ] Context compression not yet tested with the real model
+
+## Phase 8: Rewrite loop fix + approval picker (2026-11-30)
+- Cause: reply with code only -> extension discarded it and asked the model to regenerate (twice)
+- [x] Removed nudge/regenerate; src/recover.js saves the code already written
+- [x] Repeat guard for tool calls; "/main.py" treated as project root file
+- [x] Manual / Auto-write picker (internalLlm.approvalMode)
+- [x] Offline tests pass, including test/loop.js
+- [ ] User to confirm in VS Code with the real model

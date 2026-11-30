@@ -1,0 +1,72 @@
+name: Build and release VSIX
+
+# Push to main / pull request : test and build the .vsix (download it from the workflow run)
+# Push a tag such as v0.2.0   : also publish a GitHub Release with the .vsix attached
+# "Run workflow" button       : build on demand
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Check that the tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json ($version)"
+            exit 1
+          fi
+
+      # test/e2e.js is left out: it needs a real LLM server.
+      - name: Test
+        run: |
+          for f in src/*.js media/*.js test/*.js; do node --check "$f"; done
+          for t in smoke stream ui context loop; do timeout 120 node "test/$t.js"; done
+
+      - name: Package
+        run: npx --yes @vscode/vsce@3 package --allow-missing-repository --skip-license
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vsix
+          path: '*.vsix'
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # only this job may create releases
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsix
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" *.vsix --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" *.vsix --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          fi

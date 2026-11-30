@@ -2,6 +2,7 @@ const vscode = require('vscode');
 const cp = require('child_process');
 const path = require('path');
 const ctx = require('./context');
+const { OMITTED } = require('./compress');
 
 const MAX_OUT = 8000;
 
@@ -14,7 +15,10 @@ function workspaceRoot() {
 /** Resolve a relative path inside the workspace; reject anything outside it. */
 function resolveUri(rel) {
   const baseFs = workspaceRoot().fsPath;
-  const full = path.resolve(baseFs, rel || '.');
+  let target = rel || '.';
+  // Models write "/main.py" for a file in the project root.
+  if (/^\/[^\/]+\.\w+$/.test(target)) target = target.slice(1);
+  const full = path.resolve(baseFs, target);
   const r = path.relative(baseFs, full);
   if (r.startsWith('..') || path.isAbsolute(r)) {
     throw new Error('Path is outside the workspace: ' + rel);
@@ -59,15 +63,26 @@ function getBuiltinTools() {
   return [
     {
       name: 'read_file',
-      description: 'Read a text file in the workspace.',
+      description: 'Read a text file in the workspace. For large files, read a line range.',
       parameters: {
         type: 'object',
-        properties: { path: { type: 'string', description: 'Path relative to workspace root' } },
+        properties: {
+          path: { type: 'string', description: 'Path relative to workspace root' },
+          start_line: { type: 'integer' },
+          end_line: { type: 'integer' }
+        },
         required: ['path']
       },
       readOnly: true,
       describe: (a) => ({ title: 'Read file: ' + shown(a.path), detail: a.path }),
-      run: async (a) => clip(await readText(resolveUri(a.path)), 20000)
+      run: async (a) => {
+        let text = await readText(resolveUri(a.path));
+        if (a.start_line || a.end_line) {
+          const start = Math.max(1, Number(a.start_line) || 1);
+          text = text.split('\n').slice(start - 1, Number(a.end_line) || undefined).join('\n');
+        }
+        return clip(text, 20000);
+      }
     },
     {
       name: 'list_directory',
@@ -108,6 +123,9 @@ function getBuiltinTools() {
             'content is empty. Call create_file again with the COMPLETE file content in the "content" argument (a plain string).'
           );
         }
+        if (a.content.startsWith(OMITTED)) {
+          throw new Error('content is a context placeholder, not file content. Send the COMPLETE file content.');
+        }
         const uri = resolveUri(a.path);
         if ((await exists(uri)) && !a.overwrite) {
           throw new Error('File already exists. Use edit_file, or set overwrite=true.');
@@ -138,6 +156,9 @@ function getBuiltinTools() {
       run: async (a) => {
         if (typeof a.old_string !== 'string' || typeof a.new_string !== 'string' || !a.old_string) {
           throw new Error('old_string and new_string must be non-empty strings. Use read_file first to copy exact text.');
+        }
+        if (a.new_string.startsWith(OMITTED)) {
+          throw new Error('new_string is a context placeholder, not real text.');
         }
         const uri = resolveUri(a.path);
         const text = await readText(uri);
@@ -179,11 +200,11 @@ function getBuiltinTools() {
       },
       readOnly: false,
       describe: (a) => ({ title: 'Run command', detail: a.command }),
-      run: (a) =>
+      run: (a, opts) =>
         new Promise((resolve) => {
           cp.exec(
             a.command,
-            { cwd: workspaceRoot().fsPath, timeout: 120000, maxBuffer: 2 * 1024 * 1024 },
+            { cwd: workspaceRoot().fsPath, timeout: 120000, maxBuffer: 2 * 1024 * 1024, signal: opts?.signal },
             (err, stdout, stderr) => {
               const code = err ? (typeof err.code === 'number' ? err.code : 'error') : 0;
               resolve(
